@@ -28,7 +28,8 @@
 		"test:answerer": "tsx --import ./tests/setup-browser-env.ts tests/answerer.test.ts",
 		"test:readonly": "tsx --import ./tests/setup-browser-env.ts tests/readonly-features.test.ts && tsx --import ./tests/setup-browser-env.ts tests/readonly-gui-security.test.ts && tsx --import ./tests/setup-browser-env.ts tests/readonly-extra.test.ts",
 		"build:style": "node scripts/build-style.js",
-		"watch:style": "node scripts/build-style.js --watch"
+		"watch:style": "node scripts/build-style.js --watch",
+		"test:openai": "tsx tests/openai-answerer.test.ts"
 	},
 	"devDependencies": {
 		"@html-eslint/eslint-plugin": "^0.15.0",
