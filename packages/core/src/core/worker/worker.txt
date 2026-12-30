@@ -1,0 +1,541 @@
+import { $, $message, CommonEventEmitter, $qs, $qsa } from 'easy-us';
+import { domSearchAll } from '../utils/dom';
+import {
+	CustomWorkOptions,
+	PrecomputedElements,
+	RawElements,
+	ResolverResult,
+	SearchedElements,
+	SimplifyWorkResult,
+	WorkContext,
+	WorkerEvents,
+	WorkOptions,
+	WorkResult,
+	WorkUploadType
+} from './interface';
+import { createDefaultQuestionResolver } from './question.resolver';
+import { defaultWorkTypeResolver } from './utils';
+
+/**
+ * 自动答题器（无轮询高并发工作池 + 乱序即刻填题引擎）
+ */
+export class OCSWorker<E extends RawElements = RawElements> extends CommonEventEmitter<WorkerEvents> {
+	opts: WorkOptions<E>;
+	isRunning = false;
+	isClose = false;
+	isStop = false;
+	totalQuestionCount = 0;
+
+	/** 元素观察器定时器（root 消失检测） */
+	private rootObserverTimer?: ReturnType<typeof setInterval>;
+	/** root 开始持续消失的时间戳（未消失为 undefined） */
+	private rootLostSince?: number;
+
+	constructor(opts: WorkOptions<E>) {
+		super();
+		this.opts = opts;
+	}
+
+	/**
+	 * 事件驱动暂停等待（替代旧版 200ms setInterval 轮询，恢复答题时 0ms 瞬时唤醒）
+	 */
+	private async waitIfPaused(): Promise<void> {
+		if (!this.isStop || this.isClose) {
+			return;
+		}
+		await new Promise<void>((resolve) => {
+			const done = () => {
+				this.off('continuate', done);
+				this.off('close', done);
+				resolve();
+			};
+			this.on('continuate', done);
+			this.on('close', done);
+			if (!this.isStop || this.isClose) {
+				done();
+			}
+		});
+	}
+
+	/**
+	 * 启动元素观察器（幂等）：root 元素从界面消失时自动关闭答题。
+	 */
+	private startRootObserver(roots: HTMLElement[]) {
+		const cfg = this.opts.rootObserver;
+		if (!cfg?.enabled || this.rootObserverTimer !== undefined) {
+			return;
+		}
+		const interval = cfg.checkIntervalMs ?? 1000;
+		const lostTimeout = cfg.lostTimeoutMs ?? 1000;
+		this.rootObserverTimer = setInterval(() => {
+			if (this.isClose) {
+				this.stopRootObserver();
+				return;
+			}
+			const alive =
+				typeof this.opts.root === 'string' && !Array.isArray(this.opts.elements)
+					? !!$qs(this.opts.root)
+					: roots.some((el) => el.isConnected);
+			if (alive) {
+				this.rootLostSince = undefined;
+				return;
+			}
+			this.rootLostSince ??= Date.now();
+			if (Date.now() - this.rootLostSince >= lostTimeout) {
+				this.stopRootObserver();
+				cfg.onRootLost?.();
+				if (!this.isClose) {
+					$message.warn({
+						content: '⚠️ 题目元素已从页面消失（页面可能已跳转或刷新），答题程序已自动关闭。',
+						duration: 0
+					});
+				}
+				this.emit('close');
+			}
+		}, interval);
+	}
+
+	/** 停止元素观察器 */
+	private stopRootObserver() {
+		if (this.rootObserverTimer !== undefined) {
+			clearInterval(this.rootObserverTimer);
+			this.rootObserverTimer = undefined;
+		}
+		this.rootLostSince = undefined;
+	}
+
+	/** 启动答题器 */
+	async doWork(options?: { enable_debug?: boolean }) {
+		this.emit('start');
+		this.isRunning = true;
+
+		this.once('close', () => {
+			this.isClose = true;
+			this.stopRootObserver();
+		});
+
+		this.on('stop', () => {
+			this.isStop = true;
+		});
+
+		this.on('continuate', () => {
+			this.isStop = false;
+		});
+
+		const precomputed = Array.isArray(this.opts.elements)
+			? (this.opts.elements as PrecomputedElements<E>[])
+			: undefined;
+		const questionRoots: HTMLElement[] = precomputed
+			? precomputed.map((item) => item.root)
+			: typeof this.opts.root === 'string'
+			? $qsa(this.opts.root)
+			: this.opts.root ?? [];
+
+		this.startRootObserver(questionRoots);
+
+		this.totalQuestionCount += questionRoots.length;
+
+		if (options?.enable_debug) {
+			console.debug('开始答题', this);
+			console.debug('题目数量: ', questionRoots.length);
+			console.debug('父节点列表: ', questionRoots);
+		}
+
+		const results: WorkResult<E>[] = [];
+
+		if (questionRoots.length === 0) {
+			throw new Error('未找到任何题目，答题结束。');
+		}
+
+		/** 搜索元素并初始化题目上下文 */
+		for (let index = 0; index < questionRoots.length; index++) {
+			const questionRoot = questionRoots[index];
+			const ctx: WorkContext<E> = {
+				searchInfos: [],
+				root: questionRoot,
+				elements: precomputed
+					? (precomputed[index] as SearchedElements<E, HTMLElement[]>)
+					: domSearchAll<E>(this.opts.elements as E, questionRoot),
+				type: undefined,
+				answerSeparators: this.opts.answerSeparators
+			};
+
+			await this.opts.onElementSearched?.(ctx.elements, questionRoot);
+			if (Array.isArray(ctx.elements.titles)) {
+				ctx.elements.titles = ctx.elements.titles.filter(Boolean) as HTMLElement[];
+			}
+			if (Array.isArray(ctx.elements.options)) {
+				ctx.elements.options = ctx.elements.options.filter(Boolean) as HTMLElement[];
+			}
+
+			if (typeof this.opts.work === 'object') {
+				ctx.type =
+					this.opts.work.type === undefined
+						? defaultWorkTypeResolver(ctx)
+						: typeof this.opts.work.type === 'string'
+						? this.opts.work.type
+						: this.opts.work.type(ctx);
+			}
+
+			results.push({
+				requested: false,
+				resolved: false,
+				ctx: ctx
+			});
+			await this.opts.onQuestionDetected?.(results[results.length - 1], results);
+		}
+
+		if (options?.enable_debug) {
+			console.debug('上下文已初始化: ', results);
+		}
+
+		if (results.length > 0) {
+			await this.opts.onResultsInit?.(results[0], 0, results);
+		}
+
+		/** 执行单道题目的搜题请求 */
+		const requestSingleQuestion = async (index: number) => {
+			let error: string | undefined;
+			const result = results[index];
+			const ctx = result.ctx || ({} as WorkContext<E>);
+
+			if (this.isClose === true) {
+				this.isRunning = false;
+				return;
+			}
+
+			try {
+				await this.waitIfPaused();
+				if (this.isClose) return;
+
+				result.searching = true;
+				await this.opts.onResultsUpdate?.(result, index, results);
+
+				ctx.searchInfos = [];
+
+				if (options?.enable_debug) {
+					console.groupEnd();
+					console.group(
+						'开始搜题: ',
+						ctx.elements.titles
+							?.map((t) => t?.innerText)
+							.filter(Boolean)
+							.join(', ')
+							.slice(0, 20)
+					);
+					console.log('ctx', result.ctx);
+				}
+
+				ctx.searchInfos = (await this.opts.answerer(ctx.elements, ctx)) || [];
+
+				ctx.searchInfos.forEach((info) => {
+					info.results = info.results.map((ans) => {
+						ans.answer = ans.answer ? ans.answer.trim() : '';
+						return ans;
+					});
+				});
+			} catch (err) {
+				console.error('【ERROR】', err);
+				error = (err as any)?.message || String(err);
+			}
+
+			result.ctx = ctx;
+			result.searching = false;
+			result.requested = true;
+			result.error = error;
+
+			if (options?.enable_debug) {
+				console.log('搜题结果: ', ctx.searchInfos);
+			}
+			await this.opts.onResultsUpdate?.(results[index], index, results);
+		};
+
+		/** 执行单道题目的选项匹配与 DOM 填写 */
+		const resolveSingleQuestion = async (index: number) => {
+			const result = results[index];
+			if (!result || result.resolved || this.isClose) {
+				return;
+			}
+
+			await this.waitIfPaused();
+			if (this.isClose) return;
+
+			let error: string | undefined;
+			let res: ResolverResult | undefined;
+
+			try {
+				if (result.ctx && result.ctx.searchInfos.length !== 0) {
+					if (typeof this.opts.work === 'object') {
+						if (result.ctx.elements.options) {
+							if (result.ctx.type) {
+								const resolver = createDefaultQuestionResolver(
+									result.ctx,
+									// @ts-ignore work.optionText 跨 E 类型透传
+									this.opts.work.optionText
+								)[result.ctx.type];
+								const handler = this.opts.work.handler;
+								res = await resolver(result.ctx.searchInfos, result.ctx.elements.options as HTMLElement[], handler);
+							} else {
+								error = '题目类型解析失败, 清前往交流群找到管理员，截图并反馈问题。';
+							}
+						} else {
+							error = 'elements.options 为空 ! 使用默认处理器, 必须提供题目选项的选择器。';
+						}
+					} else {
+						const work = this.opts.work;
+						res = await work(result.ctx);
+					}
+				} else {
+					error = result.error || '搜索不到答案, 请重新运行, 或者忽略此题。';
+				}
+			} catch (err) {
+				error = (err as any)?.message || String(err);
+			}
+
+			result.error = error;
+			result.result = res || { finish: false };
+			result.resolved = true;
+
+			if (options?.enable_debug) {
+				console.log(
+					'答题完成: ',
+					result.ctx?.elements.titles
+						?.map((t) => t?.innerText)
+						.join(', ')
+						.slice(0, 20),
+					result
+				);
+			}
+
+			await this.opts.onResultsUpdate?.(result, index, results);
+		};
+
+		/**
+		 * 零轮询高并发工作池：
+		 * - 网络搜题（requestSingleQuestion）按 concurrency 路工作协程并行拉取，无 100ms/200ms setInterval 锁开销；
+		 * - DOM 填题通过轻量串行 Promise 链（domMutationChain）互斥执行：
+		 *   默认乱序即刻填题（哪题先返回立即填入 DOM，彻底消除慢题造成的队头阻塞），又避免多协程同时点击 DOM 冲突。
+		 */
+		const concurrency = Math.max(1, Math.min(results.length, Math.floor(Number(this.opts.thread) || 1)));
+		let nextTaskIndex = 0;
+		let domMutationChain: Promise<void> = Promise.resolve();
+		const pendingResolves: Promise<void>[] = [];
+		const itemPromises: Array<Promise<void>> = new Array(results.length);
+		const itemResolvers: Array<() => void> = new Array(results.length);
+
+		if (this.opts.sequentialResolve) {
+			for (let i = 0; i < results.length; i++) {
+				itemPromises[i] = new Promise<void>((resolve) => {
+					itemResolvers[i] = resolve;
+				});
+			}
+		}
+
+		const enqueueDomResolve = (index: number) => {
+			const p = domMutationChain.then(() => resolveSingleQuestion(index)).catch((err) => console.error(err));
+			domMutationChain = p;
+			pendingResolves.push(p);
+		};
+
+		const workerLoop = async () => {
+			while (!this.isClose) {
+				const currentIndex = nextTaskIndex++;
+				if (currentIndex >= results.length) {
+					break;
+				}
+				await requestSingleQuestion(currentIndex);
+				if (this.opts.sequentialResolve) {
+					itemResolvers[currentIndex]?.();
+				} else if (!this.isClose) {
+					enqueueDomResolve(currentIndex);
+				}
+			}
+		};
+
+		const workers = Array.from({ length: concurrency }, () => workerLoop());
+
+		if (this.opts.sequentialResolve) {
+			const orderedResolver = (async () => {
+				for (let i = 0; i < results.length; i++) {
+					if (this.isClose) break;
+					await itemPromises[i];
+					await resolveSingleQuestion(i);
+				}
+			})();
+			await Promise.all([...workers, orderedResolver]);
+		} else {
+			await Promise.all(workers);
+			await Promise.all(pendingResolves);
+		}
+
+		this.isRunning = false;
+		return results;
+	}
+
+	/** 答题结果处理器 */
+	uploadHandler(options: {
+		results: WorkResult<E>[];
+		type: WorkUploadType;
+		callback: (finishedRate: number, uploadable: boolean) => void | Promise<void>;
+	}) {
+		const { results, type, callback } = options;
+		if (type !== 'nomove') {
+			let finished = 0;
+			for (const result of results) {
+				if (result.result?.finish) {
+					finished++;
+				}
+			}
+			const rate = results.length === 0 ? 0 : (finished / results.length) * 100;
+			if (type === 'force') {
+				return callback(rate, true);
+			} else {
+				return callback(rate, type === 'save' ? false : rate >= parseFloat(type.toString()));
+			}
+		}
+	}
+}
+
+export class CustomOCSWorker extends CommonEventEmitter<WorkerEvents> {
+	opts: CustomWorkOptions;
+	isRunning = false;
+	isClose = false;
+	isStop = false;
+
+	constructor(opts: CustomWorkOptions) {
+		super();
+		this.opts = opts;
+	}
+
+	private async waitIfPaused(): Promise<void> {
+		if (!this.isStop || this.isClose) {
+			return;
+		}
+		await new Promise<void>((resolve) => {
+			const done = () => {
+				this.off('continuate', done);
+				this.off('close', done);
+				resolve();
+			};
+			this.on('continuate', done);
+			this.on('close', done);
+			if (!this.isStop || this.isClose) {
+				done();
+			}
+		});
+	}
+
+	/** 启动自定义答题器（已升级支持多线程并发工作池） */
+	async doWork(options?: { enable_debug?: boolean }) {
+		this.emit('start');
+		this.isRunning = true;
+
+		this.once('close', () => {
+			this.isClose = true;
+		});
+
+		this.on('stop', () => {
+			this.isStop = true;
+		});
+
+		this.on('continuate', () => {
+			this.isStop = false;
+		});
+
+		const questions = (await this.opts.questions?.()) || [];
+
+		if (options?.enable_debug) {
+			console.debug('开始答题', this);
+			console.debug('题目数量: ', questions.length);
+		}
+		const results: SimplifyWorkResult[] = questions.map((question) => ({
+			question: question.text,
+			options: question.options,
+			requested: false,
+			resolved: false,
+			searchInfos: [],
+			type: question.type,
+			finish: false,
+			error: ''
+		}));
+
+		if (questions.length === 0) {
+			this.isRunning = false;
+			return;
+		}
+
+		const concurrency = Math.max(1, Math.min(questions.length, Math.floor(Number(this.opts.thread) || 1)));
+		const periodMs = Math.max(0, Number(this.opts.period) || 0);
+		let nextIndex = 0;
+		let nextSlotTime = Date.now();
+		let resolveChain: Promise<void> = Promise.resolve();
+
+		const acquirePaceDelay = (): number => {
+			if (periodMs <= 0) return 0;
+			const now = Date.now();
+			const stepMs = Math.max(0, Math.floor(periodMs / concurrency));
+			const scheduled = Math.max(now, nextSlotTime);
+			nextSlotTime = scheduled + stepMs;
+			return Math.max(0, scheduled - now);
+		};
+
+		const processOne = async (index: number) => {
+			if (this.isClose) return;
+			await this.waitIfPaused();
+			if (this.isClose) return;
+
+			const waitMs = acquirePaceDelay();
+			if (waitMs > 0) {
+				await $.sleep(waitMs);
+			}
+			if (this.isClose) return;
+
+			const question = questions[index];
+			try {
+				const infos = await this.opts.answerer(question.text);
+				results[index].searchInfos = infos.map((i) => ({
+					name: i.name,
+					homepage: i.homepage,
+					icon: i.icon,
+					results: i.results.map((r) => [r.question, r.answer, r.extra_data || {}]),
+					error: i.error,
+					extra: i.extra,
+					url: i.url
+				}));
+				results[index].requested = true;
+				await this.opts.onResultsUpdate?.(results[index], index, results);
+
+				await (resolveChain = resolveChain.then(async () => {
+					try {
+						const resolved = await this.opts.resolver(infos);
+						results[index].finish = resolved.finish;
+						results[index].error = resolved.error;
+						results[index].resolved = true;
+					} catch (err) {
+						results[index].finish = false;
+						results[index].error = err instanceof Error ? err.message : String(err);
+						results[index].resolved = true;
+					}
+					await this.opts.onResultsUpdate?.(results[index], index, results);
+				}));
+			} catch (err) {
+				results[index].requested = true;
+				results[index].resolved = false;
+				results[index].finish = true;
+				results[index].error = err instanceof Error ? err.message : String(err);
+				await this.opts.onResultsUpdate?.(results[index], index, results);
+			}
+		};
+
+		const workers = Array.from({ length: concurrency }, async () => {
+			while (!this.isClose) {
+				const idx = nextIndex++;
+				if (idx >= questions.length) break;
+				await processOne(idx);
+			}
+		});
+
+		await Promise.all(workers);
+		this.isRunning = false;
+	}
+}

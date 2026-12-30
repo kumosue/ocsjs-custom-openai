@@ -1,0 +1,224 @@
+import { SearchInformation } from '../answer-wrapper/interface';
+
+export type ElementResolver<R> = (root: HTMLElement | Document) => R;
+export type RawElements = Record<
+	string | symbol,
+	string | ElementResolver<(HTMLElement | null)[]> | ElementResolver<HTMLElement | null>[]
+> & {
+	/** 题目元素选择器（复数，允许多个题干片段） */
+	titles?: string | ElementResolver<(HTMLElement | null)[]> | ElementResolver<HTMLElement | null>[];
+	/** 题目选项的元素选择器 */
+	options?: string | ElementResolver<(HTMLElement | null)[]> | ElementResolver<HTMLElement | null>[];
+};
+
+export type SearchedElements<E, T> = Record<keyof E, T> & {
+	/** 题目元素选择器（复数，允许多个题干片段） */
+	titles?: T extends Array<infer ArrayType> ? (ArrayType | null)[] : T;
+	/** 题目选项的元素选择器 */
+	options?: T extends Array<infer ArrayType> ? (ArrayType | null)[] : T;
+	/**
+	 * 预计算元素集模式下随元素集传入的题目根元素。
+	 * 常规模式下由 WorkOptions.root 提供，此处为 undefined。
+	 */
+	root?: T extends Array<infer ArrayType> ? ArrayType : T;
+};
+
+export type PrecomputedElements<E extends RawElements = RawElements> = {
+	/** 该题的根元素，替代 WorkOptions.root */
+	root: HTMLElement;
+	/** 题干元素（对齐 querySelector：允许 null，答题器会自动过滤） */
+	titles?: (HTMLElement | null)[];
+	/** 选项元素（对齐 querySelector：允许 null，答题器会自动过滤） */
+	options?: (HTMLElement | null)[];
+} & {
+	/** 任意自定义搜集结果，原样进入 ctx.elements */
+	[K in Exclude<keyof E, 'root' | 'titles' | 'options'>]?: E[K] | any;
+};
+
+/** 题目类型 */
+export type QuestionTypes = 'single' | 'multiple' | 'completion' | 'judgement' | undefined;
+
+export type AnswerMatchMode = 'exact' | 'similar';
+
+/** 答题器上下文 */
+export interface WorkContext<E> {
+	root: HTMLElement;
+	elements: SearchedElements<E, HTMLElement[]>;
+	searchInfos: SearchInformation[];
+	type: QuestionTypes;
+	/** 答案分隔符 */
+	answerSeparators?: string[];
+}
+
+/** 答案题目处理器结果 */
+export interface ResolverResult {
+	[x: string]: any;
+	finish: boolean;
+}
+
+/** 答题结果 */
+export interface WorkResult<E extends RawElements> {
+	/** 查题完毕 */
+	requested: boolean;
+	/** 正在搜题中（查题线程已启动但尚未返回，供结果面板显示等待动画） */
+	searching?: boolean;
+	/** 答题完毕 */
+	resolved: boolean;
+	result?: ResolverResult;
+	error?: string;
+	ctx?: WorkContext<E>;
+}
+
+export interface SimplifyWorkResult {
+	/** 题目 */
+	question: string;
+	/** 选项 */
+	options: string[];
+	/** 题目类型 */
+	type: QuestionTypes;
+	/** 答题错误信息 */
+	error?: string;
+	/** 是否完成 */
+	finish?: boolean;
+	/** 正在等待 查题 线程处理 */
+	requested: boolean;
+	/** 正在搜题中（供结果面板显示等待动画） */
+	searching?: boolean;
+	/** 正在等待 答题 线程处理 */
+	resolved: boolean;
+	/** 查题信息 */
+	searchInfos: {
+		/** 题目名 */
+		name: SearchInformation['name'];
+		/** 题库链接 */
+		homepage?: SearchInformation['homepage'];
+		/** 题库图标 */
+		icon?: SearchInformation['icon'];
+		/** 题库搜索错误信息 */
+		error?: string;
+		/** 搜索结果 [题目，答案，额外数据] */
+		results: [string, string, object][];
+		/** 题库级只读附加数据 */
+		extra?: SearchInformation['extra'];
+		/** 实际题库接口地址 */
+		url?: string;
+	}[];
+}
+
+/** 答案题目处理器 */
+export type QuestionResolver<E> = (
+	/** 查题信息 */
+	searchInfos: SearchInformation[],
+	/** 选项 */
+	options: HTMLElement[],
+	handler: (
+		type: QuestionTypes,
+		answer: string,
+		option: HTMLElement,
+		ctx: WorkContext<SearchedElements<E, HTMLElement[]>>
+	) => void | Promise<void>
+) => Promise<ResolverResult>;
+
+export interface DefaultWork<E extends RawElements> {
+	/** 工作器的题目类型 */
+	type?: QuestionTypes | { (ctx: WorkContext<E>): QuestionTypes };
+	/**
+	 * 选项文本提供器：替代默认 `o.innerText`。
+	 */
+	optionText?: (el: HTMLElement, i: number) => string;
+	handler: (
+		type: QuestionTypes,
+		answer: string,
+		option: HTMLElement,
+		ctx: WorkContext<SearchedElements<E, HTMLElement[]>>
+	) => void;
+}
+
+export type CustomWork<E extends RawElements> = (ctx: WorkContext<E>) => Promise<ResolverResult>;
+
+/** 查题器的类型 */
+export type AnswererType<E> = (
+	elements: SearchedElements<E, HTMLElement[]>,
+	ctx: WorkContext<SearchedElements<E, HTMLElement[]>>
+) => SearchInformation[] | Promise<SearchInformation[]>;
+
+/**
+ * 元素观察器配置：root 元素从界面消失时自动关闭答题器
+ */
+export interface RootObserverOptions {
+	/** 是否启用（默认 false，不传配置则完全不启用，向后兼容） */
+	enabled?: boolean;
+	/** 检测间隔（毫秒），默认 1000 */
+	checkIntervalMs?: number;
+	/** root 元素持续消失多少毫秒后判定为丢失（默认 3000） */
+	lostTimeoutMs?: number;
+	/** 判定丢失时的回调 */
+	onRootLost?: () => void;
+}
+
+/**
+ * 答题器参数
+ */
+export interface WorkOptions<E extends RawElements> {
+	root?: string | HTMLElement[];
+	elements: E | PrecomputedElements<E>[];
+	/** 查题器 */
+	answerer: AnswererType<E>;
+	/** 工作器 */
+	work: DefaultWork<E> | CustomWork<E>;
+	/** 多线程并发数量（个），支持 1 ~ 16+ */
+	thread?: number;
+	/** 是否强制按题号顺序串行填题（默认 false：哪道题先搜完立即填入页面，消除队头阻塞） */
+	sequentialResolve?: boolean;
+	/** 分隔符 */
+	answerSeparators?: string[];
+	/** 元素观察器 */
+	rootObserver?: RootObserverOptions;
+	/** 当元素被搜索到 */
+	onElementSearched?: (elements: SearchedElements<E, HTMLElement[]>, root: HTMLElement) => void | Promise<void>;
+	/** 题目检测到（加入待答队列）时的回调 */
+	onQuestionDetected?: (currentResult: WorkResult<E>, res: WorkResult<E>[]) => void | Promise<void>;
+	/** 元素准备完毕、即将开始答题时回调 */
+	onResultsInit?: (currentResult: WorkResult<E>, currentIndex: number, res: WorkResult<E>[]) => void | Promise<void>;
+	/** 监听搜题结果 */
+	onAnswerSearched?: (
+		searchInfo: SearchInformation,
+		currentResult: WorkResult<E>,
+		currentIndex: number
+	) => void | Promise<void>;
+	/** 监听答题结果 */
+	onResultsUpdate?: (currentResult: WorkResult<E>, currentIndex: number, res: WorkResult<E>[]) => void | Promise<void>;
+}
+
+export interface CustomWorkOptions {
+	period: number;
+	/** 多线程并发数量（默认 1） */
+	thread?: number;
+	questions: () =>
+		| { text: string; options: string[]; type: QuestionTypes }[]
+		| Promise<{ text: string; options: string[]; type: QuestionTypes }[]>;
+	answerer: (question: string) => SearchInformation[] | Promise<SearchInformation[]>;
+	resolver: (searchInfos: SearchInformation[]) => ResolverResult | Promise<ResolverResult>;
+
+	/** 监听答题结果 */
+	onResultsUpdate?: (
+		currentResult: SimplifyWorkResult,
+		currentIndex: number,
+		res: SimplifyWorkResult[]
+	) => void | Promise<void>;
+}
+
+export type WorkUploadType = 'save' | 'nomove' | 'force' | number;
+
+export type WorkerEvents = {
+	/** 答题开始 */
+	start: () => void;
+	/** 答题结果 */
+	done: () => void;
+	/** 关闭答题 */
+	close: () => void;
+	/** 暂停答题 */
+	stop: () => void;
+	/** 继续答题 */
+	continuate: () => void;
+};
